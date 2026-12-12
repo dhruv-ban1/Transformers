@@ -59,18 +59,56 @@ class PositionalEncoding(nn.Module):
 
 
 class RoPE(nn.Module):
-    def __init__(self, d_model: int, seq_len):
-        super(RoPE, self).__init__()
-        self.d_model = d_model
-        self.seq_len = seq_len  # You can adjust this based on your needs
-        self.inv_freq = 1.0 / (10000 ** (torch.arange(0, d_model, 2).float() / d_model))
+
+    def __init__(self, seq_len: int, head_dim:int, theta: float = 10000.0, device: str = 'cpu'):
+        super().__init__()
+
+        assert head_dim % 2 == 0, "head_dim must be even for RoPE"
+
+        self.seq_len = seq_len
+        self.device = device
+        self.theta = theta
+        self.head_dim = head_dim
+
+        theta_num = torch.arange(0, head_dim, 2).float()
+        inv_freq = 1.0 / (theta ** (theta_num / head_dim)).to(device)
+
+        m = torch.arange(seq_len, device=device).float()
+
+        # shape (Head_dim/2) -> (seq_len, head_dim/2)
+        frequency_matrix = torch.outer(m, inv_freq).float() # shape (seq_len, head_dim/2)
+
+        frequency_complex = torch.polar(torch.ones_like(frequency_matrix), frequency_matrix) # shape (seq_len, head_dim/2)
+
+        self.register_buffer('frequency_complex', frequency_complex, persistent=False)  # shape (seq_len, head_dim/2)
+        self.register_buffer("inv_freq", inv_freq)
 
     def forward(self, x):
-        seq_len = x.size(1)
-        positions = torch.arange(0, seq_len, dtype=torch.float).unsqueeze(1)
-        freqs = positions * self.inv_freq.unsqueeze(0)
-        emb = torch.stack([torch.cos(freqs), torch.sin(freqs)], dim=-1).view(seq_len, self.d_model)
-        return x + emb.unsqueeze(0)
+
+
+        # x shape: (Batch, num_heads, seq_len, head_dim)
+        batch_size, num_heads, seq_len, head_dim = x.shape
+
+        if head_dim != self.head_dim:
+            raise ValueError(f"Expected head_dim {self.head_dim}, but got {head_dim}")
+
+        if seq_len > self.seq_len:
+            raise ValueError(f"Input sequence length {seq_len} exceeds maximum sequence length {self.seq_len}")
+        
+        # Split the last dimension into two halves for complex multiplication
+        # shape: (Batch, num_heads, seq_len, head_dim/2)
+        x_complex = torch.view_as_complex(x.float().reshape(*x.shape[:-1], -1, 2))  
+
+        # (seq_len, head_dim/2) -> (1, 1, seq_len, head_dim/2)
+        frequency_complex = self.frequency_complex[:seq_len].unsqueeze(0).unsqueeze(0)  
+
+        # shape: (Batch, num_heads, seq_len, head_dim/2)
+        x_rotated = x_complex * frequency_complex  
+
+        # Convert  back to real representation
+        x_out = torch.view_as_real(x_rotated).reshape(batch_size, num_heads, seq_len, head_dim)  # shape: (Batch, num_heads, seq_len, head_dim)
+        x_out = x_out.reshape(*x.shape)
+        return x_out.type_as(x) # Ensure the output has the same dtype as the input    
 
 
 
@@ -107,10 +145,11 @@ class FeedForward(nn.Module):
     
 
 class MultiHeadAttention(nn.Module):
-    def __init__(self, d_model: int, num_heads: int, dropout: float = 0.1):
+    def __init__(self, d_model: int, num_heads: int, dropout: float = 0.1, rope: RoPE = None):
         super().__init__()
         self.d_model= d_model
         self.num_heads = num_heads
+        self.rope = rope
 
         if(d_model % num_heads != 0):
             raise ValueError(f"d_model ({d_model}) must be divisible by num_heads ({num_heads})")
@@ -122,7 +161,7 @@ class MultiHeadAttention(nn.Module):
         self.w_v = nn.Linear(d_model, d_model) # value matrix
 
         self.w_o = nn.Linear(d_model, d_model) # output projection matrix
-        self.droput = nn.Dropout(dropout)
+        self.dropout = nn.Dropout(dropout)
 
 
 
@@ -151,8 +190,12 @@ class MultiHeadAttention(nn.Module):
         key = key.view(key.shape[0], key.shape[1], self.num_heads, self.d_k).transpose(1,2) # (Batch, num_heads, no_token, d_k)
         value = value.view(value.shape[0], value.shape[1], self.num_heads, self.d_k).transpose(1,2) # (Batch, num_heads, no_token, d_k) 
 
+        # Apply RoPE to the query and key tensors
+        if self.rope is not None:
+            query = self.rope(query) # (Batch, num_heads, no_token, d_k)
+            key = self.rope(key) # (Batch, num_heads, no_token, d_k)
 
-        x,  self.attention_scores = MultiHeadAttention.attention(query, key, value, mask, self.droput) # (Batch, num_heads, no_token, d_k )
+        x,  self.attention_scores = MultiHeadAttention.attention(query, key, value, mask, self.dropout) # (Batch, num_heads, no_token, d_k )
 
         # (Batch, num_heads, no_tokens, d_k) --> (Batch, no_tokens, num_heads, d_k) --> (Batch, no_tokens, d_model)
 
@@ -243,24 +286,22 @@ class ProjectionLayer(nn.Module):
 
 class Transformer(nn.Module):
 
-    def __init__(self, encoder: Encoder, decoder: Decoder, src_embed: InputEmbedding, tgt_embed: InputEmbedding, src_pos: PositionalEncoding, tgt_pos: PositionalEncoding, projection_layer: ProjectionLayer):
+    def __init__(self, encoder: Encoder, decoder: Decoder, src_embed: InputEmbedding, tgt_embed: InputEmbedding, projection_layer: ProjectionLayer):
         super().__init__()
         self.encoder = encoder
         self.decoder = decoder
         self.src_embed = src_embed
         self.tgt_embed = tgt_embed
-        self.src_pos = src_pos
-        self.tgt_pos = tgt_pos
         self.projection_layer = projection_layer
 
     def encode(self, src, src_mask):
         src = self.src_embed(src)
-        src = self.src_pos(src)
+        # src = self.src_pos(src) Using RoPE
         return self.encoder(src, src_mask)
 
     def decode(self, encoder_output, src_mask, tgt, tgt_mask):
         tgt = self.tgt_embed(tgt)
-        tgt = self.tgt_pos(tgt)
+        # tgt = self.tgt_pos(tgt) Using RoPE
         return self.decoder(tgt, encoder_output, src_mask, tgt_mask)
 
     def project(self, x):
@@ -269,20 +310,20 @@ class Transformer(nn.Module):
 def build_transformer(src_vocab_size: int, tgt_vocab_size: int, src_seq_length: int, tgt_seq_length: int, d_model: int, N: int =6, num_heads: int = 8, d_ff: int = 2048, dropout: float = 0.1) -> Transformer:
     src_embed = InputEmbedding(src_vocab_size, d_model)
     tgt_embed = InputEmbedding(tgt_vocab_size, d_model)
-    src_pos = PositionalEncoding(d_model, src_seq_length, dropout)
-    tgt_pos = PositionalEncoding(d_model, tgt_seq_length, dropout)
-
+    # src_pos = PositionalEncoding(d_model, src_seq_length, dropout)
+    # tgt_pos = PositionalEncoding(d_model, tgt_seq_length, dropout)
+    rope = RoPE(seq_len=max(src_seq_length, tgt_seq_length), head_dim=d_model // num_heads)
     encoder_blocks = []
     for _ in range(N):
-        self_attention_block = MultiHeadAttention(d_model, num_heads, dropout)
+        self_attention_block = MultiHeadAttention(d_model, num_heads, dropout, rope)
         feed_forward_block = FeedForward(d_model, d_ff, dropout)
         encoder_block = EncoderBlock(self_attention_block, feed_forward_block, dropout)
         encoder_blocks.append(encoder_block)
 
     decoder_blocks = []
     for _ in range(N):
-        self_attention_block = MultiHeadAttention(d_model, num_heads, dropout)
-        cross_attention_block = MultiHeadAttention(d_model, num_heads, dropout)
+        self_attention_block = MultiHeadAttention(d_model, num_heads, dropout, rope)
+        cross_attention_block = MultiHeadAttention( d_model, num_heads, dropout, rope=None)
         feed_forward_block = FeedForward(d_model, d_ff, dropout)
         decoder_block = DecoderBlock(self_attention_block, cross_attention_block, feed_forward_block, dropout)
         decoder_blocks.append(decoder_block)
@@ -296,7 +337,7 @@ def build_transformer(src_vocab_size: int, tgt_vocab_size: int, src_seq_length: 
 
     projection_layer = ProjectionLayer(d_model, tgt_vocab_size)
 
-    transformer = Transformer(encoder, decoder, src_embed, tgt_embed, src_pos, tgt_pos, projection_layer)
+    transformer = Transformer(encoder, decoder, src_embed, tgt_embed, projection_layer)
 
     for p in transformer.parameters():
         if p.dim() > 1:
