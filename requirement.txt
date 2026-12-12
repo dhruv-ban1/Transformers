@@ -1,0 +1,6 @@
+torch
+numpy
+datasets
+tokenizers
+tensorboard
+tqdm
