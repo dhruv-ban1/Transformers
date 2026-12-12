@@ -3,8 +3,8 @@ import os
 def get_config():
     return {
         "seed": 42,
-        "batch_size": 16,
-        "num_epochs": 20,
+        "batch_size": 8,
+        "num_epochs": 10,
         "lr": 1e-4,
         "seq_len": 128,
         "d_model": 512,
